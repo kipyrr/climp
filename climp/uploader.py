@@ -25,6 +25,7 @@ from enum import Enum
 import httplib2
 from googleapiclient.errors import HttpError
 
+from climp import status
 from climp.db import Clip, Db
 from climp.drive import AuthExpired, SessionExpired
 
@@ -227,6 +228,7 @@ class UploadWorker:
 
         self.db.mark_done(clip.id, response["id"], response.get("webViewLink", ""))
         log.info("done: %s -> %s", clip.path.name, response["id"])
+        status.report("ok", f"Uploaded {clip.path.name}")
         return UploadOutcome(Result.DONE, response["id"])
 
     def _pump(self, request, clip: Clip):
@@ -280,4 +282,5 @@ class UploadWorker:
             detail = f"{detail} (gave up after {clip.attempts + 1} attempts)"
 
         self.db.mark_failed(clip.id, detail)
+        status.report("failed", f"{clip.path.name}: {detail}")
         return UploadOutcome(Result.FAILED, detail)

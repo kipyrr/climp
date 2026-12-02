@@ -31,6 +31,7 @@ from climp import config as config_module
 from climp import logging_setup
 from climp import redo as redo_module
 from climp import retention
+from climp import status
 from climp.db import Db
 from climp.drive import AuthExpired, DriveClient
 from climp.reconciler import reconcile
@@ -514,6 +515,7 @@ class Application:
 
     def shutdown(self) -> None:
         log.info("stopping")
+        status.report("offline", "Climp was closed", expect_next=False, wait=True)
         self.stop.set()
         if self.tray is not None:
             try:
@@ -525,6 +527,18 @@ class Application:
         for t in self._threads:
             t.join(timeout=5)
         self.db.close()
+
+    def heartbeat_note(self) -> str:
+        """One line for the K.I.P.S. status board."""
+        c = self.db.counts_by_state()
+        waiting = c["candidate"] + c["ready"] + c["uploading"]
+        if not self.drive_ready:
+            return f"Running, NOT signed in to Google, {waiting} waiting"
+        if c["failed"]:
+            return f"Running, {waiting} waiting, {c['failed']} failed"
+        if self.deferring and waiting:
+            return f"Running, {waiting} waiting (paused while gaming)"
+        return f"Running, {waiting} waiting, {c['done']} uploaded"
 
     @property
     def deferring(self) -> bool:
@@ -585,6 +599,7 @@ def main() -> None:
 
     app.start()
     logging_setup.start_rss_logger(app.stop)
+    status.start_heartbeat(app.stop, app.heartbeat_note)
 
     if args.no_tray or args.seconds is not None:
         _run_headless(app, args.seconds)
