@@ -397,6 +397,51 @@ class Db:
         rows = self.conn.execute("SELECT * FROM clips WHERE state=? ORDER BY id", (state,)).fetchall()
         return [Clip.from_row(r) for r in rows]
 
+    # --- redo -------------------------------------------------------------
+
+    def state_for_path(self, path: Path | str) -> str | None:
+        row = self.conn.execute(
+            "SELECT state FROM clips WHERE path_key=?", (normalise(path),)
+        ).fetchone()
+        return row["state"] if row else None
+
+    def requeue_for_redo(self, path: Path | str) -> str:
+        """Put a clip back in the queue so it is edited and uploaded again.
+
+        A done or failed row goes straight back to ready with a clean slate: no
+        attempts, no error, and no session URI, so the upload creates a new
+        Drive file rather than resuming the old one. A clip the database has
+        never seen -- typically one older than backfill_since -- is inserted
+        already ready: someone asked for it by name, so the backfill cut-off
+        does not apply. A row that is already queued is left as it is, and a
+        row mid-upload is not touched.
+
+        Returns "requeued", "added", "queued" (already waiting) or "busy".
+        """
+        now = self._clock()
+        key = normalise(path)
+        row = self.conn.execute("SELECT id, state FROM clips WHERE path_key=?", (key,)).fetchone()
+        if row is None:
+            self.conn.execute(
+                """INSERT INTO clips (path, path_key, state, stable_count, first_seen_at, updated_at)
+                   VALUES (?, ?, ?, 0, ?, ?)
+                   ON CONFLICT(path_key) DO NOTHING""",
+                (str(path), key, READY, now, now),
+            )
+            return "added"
+        if row["state"] == UPLOADING:
+            return "busy"
+        if row["state"] in (CANDIDATE, READY):
+            return "queued"
+        self.conn.execute(
+            """UPDATE clips
+                  SET state=?, attempts=0, next_attempt_at=NULL, last_error=NULL,
+                      session_uri=NULL, retired_at=NULL, updated_at=?
+                WHERE id=? AND state IN (?, ?)""",
+            (READY, now, row["id"], DONE, FAILED),
+        )
+        return "requeued"
+
     # --- internal ---------------------------------------------------------
 
     def _transition(self, clip_id: int, from_states: tuple[str, ...], to_state: str) -> None:

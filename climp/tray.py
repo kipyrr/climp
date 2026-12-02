@@ -152,6 +152,30 @@ def ask_for_folder(initial: str | None = None) -> str | None:
     return chosen or None
 
 
+def ask_for_clip(initial: str | None = None) -> str | None:
+    """Show a file picker for one clip. Returns the chosen path, or None if cancelled."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        log.error("tkinter is unavailable, so the clip picker cannot open")
+        return None
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        chosen = filedialog.askopenfilename(
+            title="Choose a clip to redo (re-edit and upload again)",
+            initialdir=initial or "",
+            filetypes=[("Video clips", "*.mp4"), ("All files", "*.*")],
+        )
+    finally:
+        root.destroy()
+
+    return chosen or None
+
+
 class Tray:
     def __init__(
         self,
@@ -164,6 +188,7 @@ class Tray:
         retention=None,
         source=None,
         auth=None,
+        redo=None,
     ) -> None:
         self.db = db
         self.stop = stop_event
@@ -174,6 +199,7 @@ class Tray:
         self._retention = retention
         self._source = source
         self._auth = auth
+        self._redo = redo
         self._menu_state: tuple | None = None
         # Shown in the menu. Several confusing sessions came from looking at
         # an instance started before a fix landed; this makes that visible.
@@ -291,6 +317,8 @@ class Tray:
                 yield pystray.MenuItem(self._retention_label(), pystray.Menu(*self._retention_items()))
 
             yield pystray.Menu.SEPARATOR
+            if self._redo is not None:
+                yield pystray.MenuItem("Redo a clip...", self._redo_pick)
             yield pystray.MenuItem("Diagnostics", pystray.Menu(*self._diagnostic_items()))
             yield pystray.MenuItem("Open Drive folder", self._open_drive)
             yield pystray.MenuItem("Open log file", self._open_log)
@@ -411,6 +439,34 @@ class Tray:
         root = self._source.clips_root
         if root.is_dir():
             os.startfile(root)  # noqa: S606 - the user's own folder
+
+    # --- redo --------------------------------------------------------------
+
+    def _redo_pick(self, _icon=None, _item=None) -> None:
+        """File picker on its own thread: a blocking menu callback freezes the tray."""
+        threading.Thread(target=self._redo_pick_blocking, name="pick-redo", daemon=True).start()
+
+    def _redo_pick_blocking(self) -> None:
+        initial = str(self._source.clips_root) if self._source is not None else None
+        chosen = ask_for_clip(initial)
+        if not chosen:
+            return
+        try:
+            outcome = self._redo(Path(chosen))
+        except Exception:
+            log.exception("redo failed for %s", chosen)
+            outcome = "error"
+        if self.icon is not None:
+            message = {
+                "busy": "That clip is uploading right now. Try again when it finishes.",
+                "missing": "That file no longer exists.",
+                "error": "Redo failed. See the log for details.",
+            }.get(outcome, "Queued. It will be re-edited and uploaded again.")
+            try:
+                self.icon.notify(message, f"Redo: {Path(chosen).name[:50]}")
+            except Exception:
+                log.debug("tray notification unavailable", exc_info=True)
+        self.refresh()
 
     # --- retention (D18/D19) ----------------------------------------------
 

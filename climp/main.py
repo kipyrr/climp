@@ -29,6 +29,7 @@ from pathlib import Path
 from climp import activity
 from climp import config as config_module
 from climp import logging_setup
+from climp import redo as redo_module
 from climp import retention
 from climp.db import Db
 from climp.drive import AuthExpired, DriveClient
@@ -41,6 +42,7 @@ from climp.watcher import Watcher
 log = logging.getLogger("climp")
 
 QUOTA_REFRESH_SECONDS = 300
+REDO_POLL_SECONDS = 3.0
 # Local\ scopes it to this login session, so it cannot collide with
 # another Windows user running their own copy.
 SINGLE_INSTANCE_MUTEX = r"Local\climp-single-instance"
@@ -255,6 +257,7 @@ class Application:
         for i in range(self.cfg.concurrency):
             self._spawn(f"upload-{i}", self._upload_loop)
         self._spawn("sweeper", self._sweep_loop)
+        self._spawn("redo", self._redo_loop)
         self._spawn("retention", self._retention_loop)
         if self.cfg.retention_enabled:
             log.info(
@@ -406,6 +409,20 @@ class Application:
             log.exception("upload worker died")
         finally:
             self.db.close()
+
+    def _redo_loop(self) -> None:
+        """Pick up redo requests dropped in <app dir>/redo.txt (see climp/redo.py)."""
+        while not self.stop.is_set():
+            try:
+                redo_module.process_requests(self.db, self.cfg.app_dir, self.cfg.clips_root)
+            except Exception:
+                log.exception("redo pass failed")
+            self.stop.wait(REDO_POLL_SECONDS)
+        self.db.close()
+
+    def redo_clip(self, path: Path) -> str:
+        """Re-edit and re-upload one clip. Called from the tray's "Redo a clip..."."""
+        return redo_module.redo(self.db, Path(path))
 
     def _should_defer_uploads(self) -> bool:
         """Hold uploads back while gaming (roadblock 4), or while Drive is unusable.
@@ -583,6 +600,7 @@ def main() -> None:
         retention=app.retention_control,
         source=app.source_control,
         auth=app,
+        redo=app.redo_clip,
     )
     log.info("running in the tray. Use its Quit item to stop.")
     try:

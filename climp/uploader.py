@@ -37,7 +37,7 @@ EDIT_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "climp" / "edit
 
 
 def prepare_clip(src: Path) -> Path:
-    """Make the TikTok-ready edit; fall back to the raw clip if anything fails."""
+    """Make the TikTok-ready edit (no captions); fall back to the raw clip if anything fails."""
     out = EDIT_DIR / (src.stem + "_tiktok.mp4")
     if out.exists() and out.stat().st_size > 0:
         return out  # already edited (e.g. on a retry)
