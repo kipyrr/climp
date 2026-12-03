@@ -324,13 +324,18 @@ class MontageSession:
 class MontageController:
     """One window and one render at a time. Safe to call from any thread."""
 
-    def __init__(self, job_factory: Callable[..., MontageJob] = MontageJob) -> None:
+    def __init__(self, job_factory: Callable[..., MontageJob] = MontageJob,
+                 finisher=None) -> None:
         self._job_factory = job_factory
+        # climp.montage.finish.MontageFinisher, or None (no save/upload step)
+        self.finisher = finisher
         self._lock = threading.Lock()
         self._window_open = False
         self.raise_requested = threading.Event()
         self.job: MontageJob | None = None
         self.on_finished: Callable[[MontageJob], None] | None = None
+        self.on_uploaded: Callable[[MontageJob], None] | None = None
+        self._upload_thread: threading.Thread | None = None
 
     # window
     def open_window(self, launch: Callable[[], None], thread: bool = True) -> bool:
@@ -369,7 +374,7 @@ class MontageController:
     @property
     def busy(self) -> bool:
         job = self.job
-        return job is not None and job.state in ("queued", "rendering")
+        return job is not None and job.state in ("queued", "rendering", "saving")
 
     def start(self, plans: Sequence[ClipPlan], **kwargs) -> MontageJob:
         with self._lock:
@@ -377,6 +382,9 @@ class MontageController:
                 raise RuntimeError("a montage is already rendering")
             if not pieces_for(plans):
                 raise ValueError("nothing to render")
+            if self.finisher is not None:
+                kwargs.setdefault("finisher", self.finisher.save)
+                kwargs.setdefault("work_root", self.finisher.work_root)
             self.job = self._job_factory(list(plans), on_done=self._finished, **kwargs)
         self.job.start()
         return self.job
@@ -386,8 +394,66 @@ class MontageController:
             self.job.cancel()
 
     def _finished(self, job: MontageJob) -> None:
+        """On the job thread, once the render has ended one way or another."""
+        fin = self.finisher
+        will_upload = job.state == "done" and fin is not None and fin.can_upload
+        if fin is not None:
+            fin.tidy(active=[job.work_dir])
+        if will_upload:
+            job.upload_state = "uploading"
         if self.on_finished:
             self.on_finished(job)
+        if will_upload:
+            self._upload(job)          # on this (the job's) thread; reports when it ends
+        elif fin is not None:
+            fin.report(job)
+
+    # Drive upload: after the render, on its own thread, never with clips.db
+    @property
+    def can_retry_upload(self) -> bool:
+        job = self.job
+        return (job is not None and getattr(job, "upload_state", None) == "failed"
+                and self.finisher is not None
+                and not self.uploading)
+
+    @property
+    def uploading(self) -> bool:
+        t = self._upload_thread
+        return t is not None and t.is_alive()
+
+    def retry_upload(self) -> bool:
+        with self._lock:
+            if not self.can_retry_upload:
+                return False
+            job = self.job
+        threading.Thread(target=self._upload, args=(job,), name="climp-montage-upload",
+                         daemon=True).start()
+        return True
+
+    def _upload(self, job: MontageJob) -> None:
+        self._upload_thread = threading.current_thread()
+        try:
+            self.finisher.upload(job)
+            self.finisher.report(job)
+        finally:
+            if self.on_uploaded:
+                try:
+                    self.on_uploaded(job)
+                except Exception:
+                    log.warning("montage on_uploaded failed", exc_info=True)
+
+    @property
+    def last_montage(self) -> Path | None:
+        """The finished montage's path, if the last render finished."""
+        job = self.job
+        if job is not None and job.state == "done" and job.result is not None:
+            return Path(job.result)
+        return None
+
+    def reveal(self) -> None:
+        """Open the montages folder, selecting the last montage if there is one."""
+        if self.finisher is not None:
+            self.finisher.reveal(self.last_montage)
 
     def status_text(self) -> str | None:
         """The tray's line. None when no montage has run since Climp started."""
@@ -398,5 +464,17 @@ class MontageController:
             return "Montage: starting..."
         if job.state == "rendering":
             return f"Montage: rendering {job.done_pieces}/{job.total_pieces}"
-        return {"done": "Montage: done", "failed": "Montage: failed",
+        if job.state == "saving":
+            return "Montage: saving..."
+        if job.state == "done":
+            up = getattr(job, "upload_state", None)
+            if up == "uploading":
+                pct = int(100 * job.upload_done / job.upload_total) if job.upload_total else 0
+                return f"Montage: uploading to Drive {pct}%"
+            if up == "uploaded":
+                return "Montage: done, in Drive"
+            if up == "failed":
+                return "Montage: done, Drive upload failed"
+            return "Montage: done"
+        return {"failed": "Montage: failed",
                 "cancelled": "Montage: cancelled"}.get(job.state, f"Montage: {job.state}")

@@ -405,8 +405,15 @@ class MontageWindow:
         self.progress.pack(side="right", padx=8)
         self.status = ttk.Label(actions, text="")
         self.status.pack(side="left", padx=8)
-        self.job_label = ttk.Label(bar, text="", foreground="gray")
-        self.job_label.pack(anchor="e")
+        job_row = ttk.Frame(bar)
+        job_row.pack(fill="x", pady=(4, 0))
+        self.folder_button = ttk.Button(job_row, text="Open montages folder",
+                                        command=self._open_folder)
+        if self.controller.finisher is None:
+            self.folder_button.configure(state="disabled")
+        self.folder_button.pack(side="left")
+        self.job_label = ttk.Label(job_row, text="", foreground="gray")
+        self.job_label.pack(side="right")
 
     def _slider(self, parent, text: str, value: float, on_move) -> tk.Scale:
         frame = ttk.Frame(parent)
@@ -519,8 +526,18 @@ class MontageWindow:
             self.progress.configure(maximum=max(1, job.total_pieces), value=job.done_pieces)
             text = (f"Rendering montage: {job.done_pieces}/{job.total_pieces} cuts  "
                     "(you can close this window)")
+        elif job.state == "saving":
+            text = "Saving the montage..."
         elif job.state == "done":
             text = f"Montage ready: {job.result}"
+            up = getattr(job, "upload_state", None)
+            if up == "uploading":
+                pct = int(100 * job.upload_done / job.upload_total) if job.upload_total else 0
+                text += f"   (uploading to Drive {pct}%)"
+            elif up == "uploaded":
+                text += "   (in Drive)"
+            elif up == "failed":
+                text += "   (Drive upload failed - retry from the tray)"
         elif job.state == "failed":
             text = f"Montage failed: {job.error}"
         else:
@@ -528,6 +545,12 @@ class MontageWindow:
         if self.job_label.cget("text") != text:
             self.job_label.configure(text=text)
             self._update_actions()
+
+    def _open_folder(self) -> None:
+        try:
+            self.controller.reveal()
+        except Exception:
+            log.exception("could not open the montages folder")
 
 
 def run_window(controller: MontageController, clips_root: Path, **kwargs) -> None:

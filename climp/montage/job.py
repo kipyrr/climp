@@ -4,14 +4,18 @@ The job runs on its own thread and writes only to its own folder under
 %LOCALAPPDATA%\\climp\\montages\\.work. It never opens clips.db, never touches
 the upload worker's queue, and never writes to a clip: detection and
 rendering only read the originals. ffmpeg runs below normal priority.
+
+After a good render an optional ``finisher`` (climp/montage/finish.py) moves
+montage.mp4 out of the work folder to its final name; the controller then
+uploads it to Drive (never through clips.db).
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import os
 import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -66,17 +70,27 @@ class MontageJob:
     use_nvenc: bool = True
     on_done: Callable[["MontageJob"], None] | None = None
     renderer: Callable[..., Path] = render_montage
-    state: str = "queued"            # queued / rendering / done / failed / cancelled
+    # Called on the job thread after a good render; returns the final path.
+    finisher: Callable[["MontageJob"], Path] | None = None
+    state: str = "queued"            # queued / rendering / saving / done / failed / cancelled
     done_pieces: int = 0
     total_pieces: int = 0
     result: Path | None = None
     error: str | None = None
+    # Drive upload of the finished montage (set by the controller):
+    # None (not tried) / uploading / uploaded / failed
+    upload_state: str | None = None
+    upload_done: int = 0
+    upload_total: int = 0
+    upload_error: str | None = None
+    drive_link: str | None = None
+    started_at: dt.datetime = field(default_factory=dt.datetime.now, init=False)
     work_dir: Path = field(init=False)
     _cancel: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _thread: threading.Thread | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.work_dir = Path(self.work_root) / time.strftime("%Y%m%d-%H%M%S")
+        self.work_dir = Path(self.work_root) / self.started_at.strftime("%Y%m%d-%H%M%S")
         self.total_pieces = len(pieces_for(self.plans))
 
     def start(self) -> "MontageJob":
@@ -102,6 +116,12 @@ class MontageJob:
             self.result = self.renderer(pieces_for(self.plans), self.work_dir,
                                         use_nvenc=self.use_nvenc, progress=self._progress,
                                         cancel=self._cancel.is_set)
+            if self.finisher is not None:
+                self.state = "saving"
+                try:
+                    self.result = self.finisher(self)
+                except Exception as exc:
+                    raise RuntimeError(f"rendered, but could not save the montage: {exc}") from exc
             self.state = "done"
             log.info("montage rendered: %s", self.result)
         except Cancelled:
