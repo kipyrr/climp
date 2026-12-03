@@ -76,5 +76,27 @@
    138,
    144
   ]
+ },
+ "_about_spectate": "Kills the kill feed showed while Kip was dead and the game showed someone else's view (PAST LIVES kill cam). Detection must NOT report these. Found and checked by eye 2026-12-03.",
+ "spectate": {
+  "Marvel Rivals 2026.03.15 - 02.35.28.03.DVR.mp4": [
+   3.7,
+   11.6
+  ],
+  "Marvel Rivals 2026.10.17 - 16.35.42.10.DVR.mp4": [
+   59.6,
+   65.0
+  ],
+  "Marvel Rivals 2026.11.24 - 01.46.26.10.DVR.mp4": [
+   89.5
+  ]
+ },
+ "_about_keep": "Kip's own kills under a yellow-green screen glow (alive, KO + DOUBLE on screen). An early spectate check took the glow for the respawn countdown and lost them. Checked 2026-12-03.",
+ "keep": {
+  "Marvel Rivals 2026.10.03 - 17.21.50.10.DVR.mp4": [
+   98.6,
+   100.6,
+   101.7
+  ]
  }
 }

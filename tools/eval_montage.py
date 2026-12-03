@@ -1,10 +1,14 @@
-"""Measure montage kill detection against hand-labelled clips.
+r"""Measure montage kill detection against hand-labelled clips.
 
     .venv\Scripts\python.exe tools\eval_montage.py "E:\Marvel Rivals"
 
 Reads tools/montage_labels.json, runs climp.montage.detect on each labelled
 clip (read-only), and prints precision / recall. Clips that are missing are
 skipped and listed.
+
+Since chunk 5 it also checks the "spectate" list (kills seen while Kip was
+dead: must NOT be reported) and the "keep" list (real kills that an early
+spectate check lost: must be reported).
 """
 
 from __future__ import annotations
@@ -48,8 +52,36 @@ def score(results: dict[str, tuple[list[float], list[float]]]) -> dict[str, floa
             "f1": 2 * p * r / max(1e-9, p + r)}
 
 
+def near(t: float, dets: list[float]) -> bool:
+    return any(t - EARLY <= d <= t + LATE for d in dets)
+
+
+def check_lists(data: dict, detector, root: Path) -> tuple[int, int, int, int]:
+    """(spectate kills reported, spectate total, keep kills missed, keep total)."""
+    bad = total = missed = keep_total = 0
+    for key in ("spectate", "keep"):
+        for name, times in data.get(key, {}).items():
+            path = root / name
+            if not path.exists():
+                print("missing:", name)
+                continue
+            dets = detector(path).kills
+            for t in times:
+                hit = near(t, dets)
+                if key == "spectate":
+                    total += 1
+                    bad += hit
+                    print(f"{name}: spectate kill {t} {'REPORTED (bad)' if hit else 'left out (good)'}")
+                else:
+                    keep_total += 1
+                    missed += not hit
+                    print(f"{name}: real kill {t} {'found (good)' if hit else 'LOST (bad)'}")
+    return bad, total, missed, keep_total
+
+
 def main(root: str) -> int:
-    labels = json.loads(LABELS.read_text())["clips"]
+    data = json.loads(LABELS.read_text())
+    labels = data["clips"]
     results, missing = {}, []
     for name, kills in labels.items():
         path = Path(root) / name
@@ -67,6 +99,9 @@ def main(root: str) -> int:
     print(f"extra detections more than {NEAR_S:.0f} s from any real kill: {s['stray']}")
     if missing:
         print("missing:", *missing, sep="\n  ")
+    print()
+    bad, total, lost, keep = check_lists(data, detect, Path(root))
+    print(f"spectate kills reported: {bad}/{total}   real kills lost to the spectate check: {lost}/{keep}")
     return 0
 
 
