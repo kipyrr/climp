@@ -1,5 +1,10 @@
 # Montage kill detection (chunk 1)
 
+> Chunk 5 (Dec 3): kills seen while Kip is dead/spectating are now dropped
+> (respawn-countdown check), and detection also returns the game-audio
+> loudness. Precision 84.6% → 88.0%, recall unchanged. See
+> `docs/montage-auto.md`.
+
 `climp/montage/detect.py`: `detect(path) -> Detection(kills=[seconds...])`.
 Finds Kip's **own** kills in a Marvel Rivals clip. Reads the clip; never
 writes, moves or deletes it.

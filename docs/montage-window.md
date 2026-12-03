@@ -1,5 +1,10 @@
 # Montage window (chunk 3)
 
+> Chunk 5 (Dec 3): **Automatic** is now on by default: Climp picks timing,
+> order, what to leave out and the length, and the review screen explains it.
+> The sliders and the order list below are the override when Automatic is
+> unticked. See `docs/montage-auto.md`.
+
 Tray: **Make a montage...** opens one window (a second click brings the open
 one to the front). While a montage renders, the tray shows
 `Montage: rendering n/m`, then `Montage: done / failed / cancelled`, and a

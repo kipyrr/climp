@@ -19,6 +19,7 @@ if os.environ.get("CLIMP_GUI_TESTS") != "1":
     pytest.skip("set CLIMP_GUI_TESTS=1 to drive the real window", allow_module_level=True)
 
 tk = pytest.importorskip("tkinter")
+from tkinter import ttk  # noqa: E402
 
 from climp.montage.job import MontageJob  # noqa: E402
 from climp.montage.picker import ClipEntry, MontageController  # noqa: E402
@@ -76,8 +77,20 @@ def test_pick_review_and_render(tmp_path: Path):
         w.find_kills()
         assert pump(w, lambda: w._screen == "review")
         assert "Montage length" in w.status.cget("text")
-        flags = [c for c in w.review_inner.winfo_children()]
-        assert flags
+        # Automatic (default): Climp's plan is shown, the sliders are off, no-kill clip1 left out
+        assert w.session.auto and str(w.before_scale.cget("state")) == "disabled"
+        texts = [x.cget("text") for box in w.review_inner.winfo_children()
+                 for x in ([box] if isinstance(box, ttk.Label) else box.winfo_children())
+                 if isinstance(x, ttk.Label)]
+        assert any(t.startswith("Climp's plan:") for t in texts)
+        assert any("left out: no kills found" in t for t in texts)
+        assert [p.path.name for p in w.session.plans()] == ["clip0.mp4", "clip2.mp4"]
+
+        # Kip's own order and the sliders when he unticks Automatic
+        w.auto_var.set(False)
+        w._auto_toggled()
+        assert str(w.before_scale.cget("state")) == "normal"
+        assert [p.path.name for p in w.session.plans()] == ["clip2.mp4", "clip1.mp4", "clip0.mp4"]
         total = w.session.total_seconds()
 
         w._kill_changed(Path("clip0.mp4"), 30.0, SimpleNamespace(get=lambda: False))
