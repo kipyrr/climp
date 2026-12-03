@@ -7,3 +7,4 @@ pywin32>=310           # exclusive-open test, DPAPI token encryption
 pystray>=0.19          # tray icon
 Pillow>=11.0           # the icon image pystray renders
 psutil>=7.0            # hourly RSS sample (roadblock 12)
+numpy>=2.0             # montage kill detection (already in the venv)

@@ -1,0 +1,80 @@
+{
+ "_about": "Hand labels for montage kill detection. Seconds into each clip in E:\\Marvel Rivals; each is the first 1-s sample where Kip's own kill-feed entry was visible. Labelled 2026-12-02. A detection counts if it is 1.6 s before to 0.6 s after a label.",
+ "clips": {
+  "Marvel Rivals 2026.12.02 - 00.00.46.147.DVR.mp4": [
+   73,
+   78
+  ],
+  "Marvel Rivals 2026.12.01 - 15.30.42.18.DVR.mp4": [
+   32
+  ],
+  "Marvel Rivals 2026.12.01 - 01.22.41.40.DVR.mp4": [
+   8,
+   69,
+   83
+  ],
+  "Marvel Rivals 2026.12.01 - 00.52.44.39.DVR.mp4": [
+   14,
+   25,
+   64,
+   72,
+   75,
+   82
+  ],
+  "Marvel Rivals 2026.11.30 - 23.29.27.22.DVR.mp4": [
+   59,
+   71
+  ],
+  "Marvel Rivals 2026.11.29 - 20.08.15.10.DVR.mp4": [
+   26,
+   70,
+   73
+  ],
+  "Marvel Rivals 2026.10.10 - 22.12.45.85.DVR.mp4": [
+   7,
+   36
+  ],
+  "Marvel Rivals 2026.06.13 - 00.36.36.03.DVR.mp4": [
+   24.5
+  ],
+  "Marvel Rivals 2026.04.24 - 05.18.02.04.DVR.mp4": [
+   100,
+   124,
+   136,
+   139,
+   142,
+   144
+  ],
+  "Marvel Rivals 2026.04.01 - 00.45.34.08.DVR.mp4": [
+   97,
+   99,
+   138
+  ],
+  "Marvel Rivals 2026.03.15 - 02.35.28.03.DVR.mp4": [
+   49
+  ],
+  "Marvel Rivals 2026.02.07 - 19.57.00.02.DVR.mp4": [
+   129
+  ],
+  "Marvel Rivals 2026.01.30 - 01.38.26.06.DVR.mp4": [
+   63,
+   77,
+   127,
+   134,
+   140,
+   143
+  ],
+  "Marvel Rivals 2026.01.12 - 19.59.29.03.DVR.mp4": [
+   11.5,
+   16,
+   91,
+   92
+  ],
+  "Marvel Rivals 2025.12.05 - 21.32.35.04.DVR.mp4": [
+   136.5,
+   137,
+   138,
+   144
+  ]
+ }
+}
