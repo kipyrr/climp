@@ -20,6 +20,20 @@ re-run the measurement.
 
 Frames come from ffmpeg as raw RGB crops of the kill-feed region only,
 sampled at SAMPLE_FPS, so a 90 s clip is ~900 small images -- seconds of work.
+
+Spectating (chunk 5)
+--------------------
+While Kip is dead the game shows someone else's view (the "PAST LIVES" kill
+cam, then teammates), and the kill feed highlights THAT player's kills on the
+same light bar. Every one of those moments has the big yellow respawn
+countdown ("10s", "9s" ...) in the top-left corner, so the same ffmpeg pass
+also decodes a small crop there (COUNT_*). Kills from shortly before the
+countdown appears until shortly after it goes are dropped: see
+``spectate_spans``. Hero select and the victory screen use the same yellow
+and count as "not Kip's own gameplay" too, which is what we want.
+
+The clip's game audio (track 1 only) is read as a loudness curve for
+cuts.py: how loud the fight is decides lead-ins and joins/splits.
 """
 
 from __future__ import annotations
@@ -56,12 +70,32 @@ STEADY_DIFF = 20.0              # two samples of one bar differ less than this
 PUSHED_BACKDATE_S = 0.3        # a kill found in slot 2 happened about this much earlier
 MIN_GAP_S = 0.3                 # two events closer than this are one
 
+# Respawn countdown, top left at 1920x1080: (25,30)-(145,116).
+COUNT_X, COUNT_Y, COUNT_W, COUNT_H = 25, 30, 120, 86
+COUNT_MIN_R = 55                # dim (fading) digits still count
+COUNT_G_RATIO = (0.78, 0.88)    # the countdown's yellow: G = 0.83 R ...
+COUNT_B_RATIO = 0.25            # ... and B = 0.18 R, bright or dim
+COUNT_ON = 0.20                 # share of countdown-yellow pixels in the crop
+COUNT_EDGE_MIN = 25.0           # crisp digit edges; a yellow screen glow is soft (~15)
+SPECTATE_SHARP_S = 1.0          # a span needs this much crisp countdown in it
+SPECTATE_GAP_S = 1.5            # black fades and the scoreboard hide it briefly
+SPECTATE_MIN_S = 2.5            # a real respawn wait is longer than this
+SPECTATE_PAD = (0.3, 1.0)       # drop kills this long before / after a span
+
+LOUDNESS_RATE = 8000            # Hz, mono: plenty for a loudness curve
+
 
 @dataclass(frozen=True)
 class Detection:
     kills: list[float]          # seconds from the start of the clip
     duration: float             # seconds, as decoded
     method: str = "light-bar"
+    # (start, end) seconds where Kip was not playing (dead/spectating, menus)
+    spectate: tuple[tuple[float, float], ...] = ()
+    # kills seen in the feed during those spans, left out of ``kills``
+    spectate_kills: tuple[float, ...] = ()
+    # game-audio loudness in dBFS, SAMPLE_FPS values per second; None = no audio
+    loudness: tuple[float, ...] | None = None
 
 
 def light_fraction(frames: np.ndarray, rows: slice, cols: slice = BAR_COLS) -> np.ndarray:
@@ -173,6 +207,74 @@ def kill_frames(frames: np.ndarray, fps: float = SAMPLE_FPS) -> list[int]:
     return events
 
 
+def countdown_mask(frames: np.ndarray) -> np.ndarray:
+    """Per pixel: the countdown's yellow (bright or dimmed)."""
+    f = frames.astype(np.float32)
+    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+    lo, hi = COUNT_G_RATIO
+    return (r >= COUNT_MIN_R) & (g >= lo * r) & (g <= hi * r) & (b <= COUNT_B_RATIO * r)
+
+
+def countdown_fraction(frames: np.ndarray) -> np.ndarray:
+    """Per frame: share of countdown-yellow pixels in the top-left crop."""
+    if len(frames) == 0:
+        return np.zeros(0)
+    return countdown_mask(frames).mean(axis=(1, 2))
+
+
+def countdown_sharpness(frames: np.ndarray) -> np.ndarray:
+    """Per frame: mean brightness step across the edges of the yellow areas.
+
+    The countdown digits are crisp (steps of 30-45); a yellow-green screen
+    glow (some heroes' ultimates) passes through the same colour as a soft
+    gradient (steps of 10-20). Dimmed digits under the scoreboard are soft
+    too, which is why a span only needs SOME crisp samples.
+    """
+    if len(frames) == 0:
+        return np.zeros(0)
+    m = countdown_mask(frames)
+    lum = frames.astype(np.float32).mean(axis=-1)
+    step = np.abs(np.diff(lum, axis=2))
+    edge = np.diff(m.astype(np.int8), axis=2) != 0
+    count = edge.sum(axis=(1, 2))
+    total = (step * edge).sum(axis=(1, 2))
+    return np.where(count > 0, total / np.maximum(count, 1), 0.0)
+
+
+def spectate_spans(count_frames: np.ndarray, fps: float = SAMPLE_FPS
+                   ) -> list[tuple[float, float]]:
+    """(start, end) seconds where the respawn countdown is up. Pure.
+
+    Samples with the countdown are joined across short gaps (black fades,
+    the scoreboard dimming it). A run counts only if it lasts SPECTATE_MIN_S
+    and has SPECTATE_SHARP_S of crisp digits in it: a yellow flash in
+    gameplay is brief, and a yellow screen glow is never crisp.
+    """
+    return spans_from(countdown_fraction(count_frames), countdown_sharpness(count_frames), fps)
+
+
+def spans_from(frac, sharp, fps: float = SAMPLE_FPS) -> list[tuple[float, float]]:
+    """``spectate_spans`` from per-frame countdown fraction and sharpness. Pure."""
+    frac, sharp = np.asarray(frac), np.asarray(sharp)
+    on_mask = frac >= COUNT_ON
+    crisp = on_mask & (sharp >= COUNT_EDGE_MIN)
+    runs: list[list[int]] = []
+    gap = SPECTATE_GAP_S * fps
+    for i in np.flatnonzero(on_mask):
+        if runs and i - runs[-1][1] <= gap:
+            runs[-1][1] = int(i)
+        else:
+            runs.append([int(i), int(i)])
+    need = SPECTATE_SHARP_S * fps
+    return [(round(a / fps, 2), round((b + 1) / fps, 2)) for a, b in runs
+            if (b + 1 - a) / fps >= SPECTATE_MIN_S and crisp[a:b + 1].sum() >= need]
+
+
+def while_spectating(t: float, spans) -> bool:
+    before, after = SPECTATE_PAD
+    return any(a - before <= t <= b + after for a, b in spans)
+
+
 def read_feed(path: str | Path, fps: float = SAMPLE_FPS, ffmpeg: str = "ffmpeg") -> np.ndarray:
     """Decode only the kill-feed crop of a clip, as (N, H, W, 3) uint8."""
     vf = f"fps={fps},crop={FEED_W}:{FEED_H}:{FEED_X}:{FEED_Y}"
@@ -185,8 +287,63 @@ def read_feed(path: str | Path, fps: float = SAMPLE_FPS, ffmpeg: str = "ffmpeg")
     return np.frombuffer(out[:usable], dtype=np.uint8).reshape(-1, FEED_H, FEED_W, 3)
 
 
-def detect(path: str | Path, fps: float = SAMPLE_FPS, ffmpeg: str = "ffmpeg") -> Detection:
-    """Kill times (seconds) in one clip. Reads the clip; never writes to it."""
-    frames = read_feed(path, fps=fps, ffmpeg=ffmpeg)
-    kills = [round(i / fps, 2) for i in kill_frames(frames, fps)]
-    return Detection(kills=kills, duration=len(frames) / fps)
+def read_feed_and_countdown(path: str | Path, fps: float = SAMPLE_FPS, ffmpeg: str = "ffmpeg"
+                            ) -> tuple[np.ndarray, np.ndarray]:
+    """Decode the kill-feed crop and the countdown crop in ONE pass.
+
+    Both crops are the same height, so ffmpeg stacks them side by side and
+    the clip is decoded once, as before chunk 5.
+    """
+    graph = (f"[0:v:0]fps={fps},split=2[a][b];"
+             f"[a]crop={FEED_W}:{FEED_H}:{FEED_X}:{FEED_Y},format=rgb24[f];"
+             f"[b]crop={COUNT_W}:{COUNT_H}:{COUNT_X}:{COUNT_Y},format=rgb24[c];"
+             f"[f][c]hstack=inputs=2[out]")
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-an",
+           "-filter_complex", graph, "-map", "[out]",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    out = subprocess.run(cmd, capture_output=True, check=True, creationflags=NO_WINDOW,
+                         stdin=subprocess.DEVNULL).stdout
+    w = FEED_W + COUNT_W
+    frame = w * FEED_H * 3
+    usable = len(out) - len(out) % frame
+    both = np.frombuffer(out[:usable], dtype=np.uint8).reshape(-1, FEED_H, w, 3)
+    return both[:, :, :FEED_W], both[:, :, FEED_W:]
+
+
+def loudness_db(samples: np.ndarray, rate: int = LOUDNESS_RATE, fps: float = SAMPLE_FPS
+                ) -> np.ndarray:
+    """RMS loudness in dBFS, ``fps`` values per second, from int16 mono samples."""
+    hop = int(round(rate / fps))
+    n = len(samples) // hop
+    if n == 0:
+        return np.zeros(0)
+    x = samples[:n * hop].astype(np.float32).reshape(n, hop) / 32768.0
+    return 20 * np.log10(np.sqrt((x * x).mean(axis=1)) + 1e-5)
+
+
+def read_loudness(path: str | Path, fps: float = SAMPLE_FPS, ffmpeg: str = "ffmpeg"
+                  ) -> tuple[float, ...] | None:
+    """Game-audio loudness curve (track 1 only). None if there is no audio."""
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-vn", "-map", "0:a:0?",
+           "-ac", "1", "-ar", str(LOUDNESS_RATE), "-f", "s16le", "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, check=True, creationflags=NO_WINDOW,
+                             stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    out = out[:len(out) - len(out) % 2]
+    db = loudness_db(np.frombuffer(out, dtype=np.int16), LOUDNESS_RATE, fps)
+    return tuple(round(float(v), 1) for v in db) if len(db) else None
+
+
+def detect(path: str | Path, fps: float = SAMPLE_FPS, ffmpeg: str = "ffmpeg",
+           audio: bool = True) -> Detection:
+    """Kip's own kill times (seconds) in one clip. Reads the clip; never writes to it."""
+    frames, count = read_feed_and_countdown(path, fps=fps, ffmpeg=ffmpeg)
+    found = [round(i / fps, 2) for i in kill_frames(frames, fps)]
+    spans = spectate_spans(count, fps)
+    kills = [k for k in found if not while_spectating(k, spans)]
+    spectated = tuple(k for k in found if while_spectating(k, spans))
+    loud = read_loudness(path, fps=fps, ffmpeg=ffmpeg) if audio else None
+    return Detection(kills=kills, duration=len(frames) / fps, spectate=tuple(spans),
+                     spectate_kills=spectated, loudness=loud)
