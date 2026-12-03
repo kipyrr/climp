@@ -24,6 +24,14 @@ BASE_FILTER = (
 )
 
 
+def video_args(use_nvenc: bool = True) -> list[str]:
+    """Encoder settings shared by the clip edit and the montage."""
+    if use_nvenc:
+        return ["-c:v", "h264_nvenc", "-preset", "p7", "-rc", "vbr",
+                "-cq", "18", "-b:v", "40M", "-maxrate", "50M", "-bufsize", "80M"]
+    return ["-c:v", "libx264", "-preset", "slow", "-crf", "17"]
+
+
 def make_tiktok(src, dst=None, use_nvenc: bool = True) -> Path:
     src = Path(src).resolve()
     dst = Path(dst).resolve() if dst else src.with_name(src.stem + "_tiktok.mp4")
@@ -32,11 +40,7 @@ def make_tiktok(src, dst=None, use_nvenc: bool = True) -> Path:
 
     vf = BASE_FILTER + ",format=yuv420p[v]"
 
-    if use_nvenc:
-        video = ["-c:v", "h264_nvenc", "-preset", "p7", "-rc", "vbr",
-                 "-cq", "18", "-b:v", "40M", "-maxrate", "50M", "-bufsize", "80M"]
-    else:
-        video = ["-c:v", "libx264", "-preset", "slow", "-crf", "17"]
+    video = video_args(use_nvenc)
 
     cmd = ["ffmpeg", "-y", "-i", str(src),
            "-filter_complex", vf, "-map", "[v]", "-map", "0:a?",
