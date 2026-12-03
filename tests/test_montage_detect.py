@@ -93,27 +93,128 @@ def test_a_one_sample_flash_of_a_bar_is_ignored():
     assert D.kill_frames(f) == []
 
 
-def test_detect_reads_only_the_feed_crop_and_reports_seconds(monkeypatch, tmp_path):
+CH, CW = D.COUNT_H, D.COUNT_W
+
+
+def counts(n: int) -> np.ndarray:
+    """n frames of the top-left corner: dark gameplay, no countdown."""
+    rng = np.random.default_rng(1)
+    return rng.integers(20, 60, size=(n, CH, CW, 3), dtype=np.uint8)
+
+
+def show_countdown(frames: np.ndarray, start: int, stop: int, level: float = 1.0) -> None:
+    """Crisp yellow "9s"-like blocks, the respawn countdown's colour (250, 209, 44)."""
+    colour = (np.array([250, 209, 44]) * level).astype(np.uint8)
+    for x0, x1 in ((8, 30), (36, 44), (52, 74), (80, 88)):      # strokes of the digits
+        frames[start:stop, 6:80, x0:x1] = colour
+    frames[start:stop, 6:16, 8:74] = colour
+
+
+def show_glow(frames: np.ndarray, start: int, stop: int) -> None:
+    """A soft yellow-green screen glow: same hue, but a smooth gradient, no edges."""
+    ramp = np.linspace(1.0, 0.1, CW)[None, :, None] * np.linspace(1.0, 0.6, CH)[:, None, None]
+    frames[start:stop] = (np.array([250, 209, 44]) * ramp).astype(np.uint8)
+
+
+def test_the_countdown_makes_a_spectate_span():
+    c = counts(300)
+    show_countdown(c, 50, 120)
+    show_countdown(c, 125, 160, level=0.35)          # dimmed under the scoreboard, after a fade
+    assert D.spectate_spans(c) == [(5.0, 16.0)]
+
+
+def test_a_short_flash_of_yellow_is_not_spectating():
+    c = counts(300)
+    show_countdown(c, 50, 60)
+    assert D.spectate_spans(c) == []
+
+
+def test_a_soft_yellow_glow_is_not_spectating():
+    # Seen on Dec 3 (clip 2026.10.03 17.21): an ultimate's glow lost Kip a double kill.
+    c = counts(300)
+    show_glow(c, 50, 150)
+    assert D.spectate_spans(c) == []
+
+
+def test_kills_seen_while_spectating_are_dropped(monkeypatch, tmp_path):
+    clip = tmp_path / "Marvel Rivals 2026.03.15 - 02.35.28.03.DVR.mp4"
+    clip.write_bytes(b"original")
+    f, c = feed(300), counts(300)
+    put(f, 20, 60, seed=1)                # Kip's own kill at 2.0 s
+    show_countdown(c, 90, 200)            # dead from 9 s to 20 s
+    put(f, 130, 170, seed=2)              # "his" kill at 13 s: the player he is watching
+    put(f, 240, 280, seed=3)              # Kip's own kill at 24 s, after respawning
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        if "-vn" in cmd:                  # the loudness pass: no audio here
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"")
+        both = np.concatenate([f, c], axis=2)
+        return subprocess.CompletedProcess(cmd, 0, stdout=both.tobytes() + b"\x00" * 7)
+
+    monkeypatch.setattr(D.subprocess, "run", fake_run)
+    result = D.detect(clip)
+    assert result.kills == [2.0, 24.0]
+    assert result.spectate_kills == (13.0,)
+    assert result.spectate == ((9.0, 20.0),)
+    assert result.loudness is None
+    assert clip.read_bytes() == b"original"
+
+
+def test_detect_reads_only_the_two_crops_in_one_pass(monkeypatch, tmp_path):
     clip = tmp_path / "Marvel Rivals 2026.12.02 - 00.00.46.147.DVR.mp4"
     clip.write_bytes(b"original")
     f = feed(100)
     put(f, 15, 60, seed=3)
-    seen = {}
+    both = np.concatenate([f, counts(100)], axis=2)
+    audio = (np.sin(np.arange(D.LOUDNESS_RATE * 10) / 5) * 8000).astype(np.int16)
+    seen = []
 
     def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        return subprocess.CompletedProcess(cmd, 0, stdout=f.tobytes() + b"\x00" * 7)
+        seen.append(cmd)
+        if "-vn" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=audio.tobytes())
+        return subprocess.CompletedProcess(cmd, 0, stdout=both.tobytes() + b"\x00" * 7)
 
     monkeypatch.setattr(D.subprocess, "run", fake_run)
     result = D.detect(clip)
     assert result.kills == [1.5]
     assert result.duration == pytest.approx(10.0)
     assert result.method == "light-bar"
-    cmd = seen["cmd"]
-    assert cmd[cmd.index("-i") + 1] == str(clip)
-    assert f"crop={W}:{H}:{D.FEED_X}:{D.FEED_Y}" in cmd[cmd.index("-vf") + 1]
-    assert cmd[-1] == "-"                                # output goes to a pipe
-    assert clip.read_bytes() == b"original"              # the clip is untouched
+    assert len(result.loudness) == 100 and -30 < result.loudness[0] < 0
+    video, sound = seen
+    assert video[video.index("-i") + 1] == str(clip)
+    graph = video[video.index("-filter_complex") + 1]
+    assert f"crop={W}:{H}:{D.FEED_X}:{D.FEED_Y}" in graph
+    assert f"crop={CW}:{CH}:{D.COUNT_X}:{D.COUNT_Y}" in graph
+    assert video[-1] == "-" and sound[-1] == "-"          # output goes to a pipe
+    assert "0:a:0?" in sound                              # game audio, track 1 only
+    assert clip.read_bytes() == b"original"               # the clip is untouched
+
+
+def test_the_combined_pass_matches_the_plain_feed_crop():
+    """The feed half must be pixel-identical to chunk 1's -vf crop (thresholds were tuned on it)."""
+    import shutil
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "test.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=1920x1080:rate=30:duration=1", "-pix_fmt", "yuv420p",
+                        str(src)], check=True)
+        plain = D.read_feed(src)
+        feed_half, count_half = D.read_feed_and_countdown(src)
+        assert plain.shape == feed_half.shape and count_half.shape[1:] == (CH, CW, 3)
+        assert np.array_equal(plain, feed_half)
+
+
+def test_labels_list_spectate_kills_and_kills_to_keep():
+    data = json.loads((ROOT / "tools" / "montage_labels.json").read_text())
+    assert len(data["spectate"]) >= 3
+    assert sum(len(v) for v in data["spectate"].values()) >= 5
+    assert data["keep"]
 
 
 def test_labels_cover_at_least_ten_clips():
