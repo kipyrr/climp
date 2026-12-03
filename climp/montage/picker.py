@@ -6,9 +6,11 @@ Nothing here imports tkinter, so all of it is tested without a display:
   ShadowPlay writes into each file name.
 - ``make_thumb`` grabs one frame per clip with ffmpeg into a cache under
   %LOCALAPPDATA%\\climp\\montages\\.thumbs. It never writes next to a clip.
-- ``MontageSession`` holds what Kip has picked: the clip order, the two
-  sliders, the detected kills and which of them he unticked. Re-planning after
-  a slider move or an unticked kill never runs detection again.
+- ``MontageSession`` holds what Kip has picked: the clips, the detected kills
+  and which of them he unticked. By default (``auto``, chunk 5) Climp decides
+  the timing, order, what to leave out and the length (climp/montage/auto.py)
+  and explains it on the review screen. Unticking "Automatic" falls back to
+  Kip's own order and the two sliders. Re-planning never runs detection again.
 - ``detect_all`` is the slow part, run by the window on a worker thread.
 - ``MontageController`` is shared by the tray and the window: at most one
   window and one render at a time, and the tray's "Montage: rendering n/m".
@@ -27,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+from climp.montage import auto
 from climp.montage.cuts import DEFAULT_AFTER_S, DEFAULT_BEFORE_S
 from climp.montage.job import MONTAGE_DIR, ClipPlan, MontageJob, pieces_for, plan_clip
 from climp.montage.render import BELOW_NORMAL, NO_WINDOW
@@ -177,6 +180,9 @@ class Found:
     kills: tuple[float, ...]
     duration: float
     error: str | None = None
+    loudness: tuple[float, ...] | None = None
+    spectate: tuple[tuple[float, float], ...] = ()
+    spectate_kills: tuple[float, ...] = ()
 
 
 def detect_all(paths: Sequence[Path], detector=None,
@@ -198,7 +204,12 @@ def detect_all(paths: Sequence[Path], detector=None,
             break
         try:
             d = detector(p)
-            out[Path(p)] = Found(tuple(sorted(float(k) for k in d.kills)), float(d.duration))
+            loud = getattr(d, "loudness", None)
+            out[Path(p)] = Found(
+                tuple(sorted(float(k) for k in d.kills)), float(d.duration),
+                loudness=tuple(loud) if loud else None,
+                spectate=tuple((float(a), float(b)) for a, b in getattr(d, "spectate", ()) or ()),
+                spectate_kills=tuple(float(k) for k in getattr(d, "spectate_kills", ()) or ()))
         except Exception as exc:
             log.warning("kill detection failed for %s", p, exc_info=True)
             out[Path(p)] = Found((), 0.0, f"{type(exc).__name__}: {exc}"[:200])
@@ -219,17 +230,29 @@ class ReviewRow:
     cut_count: int
     seconds: float
     error: str | None = None
+    notes: tuple[str, ...] = ()              # automatic mode: what Climp decided and why
+    role: str | None = None                  # automatic mode: "hook" / "ending"
 
 
 class MontageSession:
-    """Order, sliders and kill choices. Touched only from the UI thread."""
+    """Order, sliders and kill choices. Touched only from the UI thread.
 
-    def __init__(self, before: float = DEFAULT_BEFORE_S, after: float = DEFAULT_AFTER_S) -> None:
+    ``auto`` (the default) lets Climp decide everything; the sliders and the
+    order list only matter when Kip turns it off.
+    """
+
+    def __init__(self, before: float = DEFAULT_BEFORE_S, after: float = DEFAULT_AFTER_S,
+                 auto: bool = True) -> None:
         self.order: list[Path] = []
         self.before = snap_slider(before)
         self.after = snap_slider(after)
         self.found: dict[Path, Found] = {}
         self.dropped: dict[Path, set[float]] = {}
+        self.auto = bool(auto)
+
+    def set_auto(self, on: bool) -> bool:
+        changed, self.auto = bool(on) != self.auto, bool(on)
+        return changed
 
     # order
     def is_selected(self, path: Path) -> bool:
@@ -290,15 +313,40 @@ class MontageSession:
         """Clips in order that have been read successfully."""
         return [p for p in self.order if p in self.found and not self.found[p].error]
 
+    def auto_montage(self) -> auto.AutoMontage:
+        """What Climp would make from the ticked clips, with its reasons."""
+        items = []
+        for p in self.ready():
+            f = self.found[p]
+            items.append(auto.ClipInput(p, tuple(self.kept_kills(p)), f.duration, f.loudness,
+                                        f.spectate, found=len(f.kills),
+                                        spectate_kills=len(f.spectate_kills)))
+        return auto.build(items)
+
     def plans(self) -> list[ClipPlan]:
         """Re-planned from the stored kills: no detection runs here."""
+        if self.auto:
+            return [ClipPlan(c.path, list(c.cuts.kills), self.found[c.path].duration, c.cuts)
+                    for c in self.auto_montage().clips]
         return [plan_clip(p, self.kept_kills(p), self.found[p].duration, self.before, self.after)
                 for p in self.ready()]
+
+    def summary(self) -> str | None:
+        """Automatic mode: one line on what Climp decided (None in manual mode)."""
+        if not self.auto:
+            return None
+        m = self.auto_montage()
+        text = f"Climp's plan: {m.summary}."
+        if m.trims:
+            text += "  Trimmed to fit: " + "; ".join(m.trims) + "."
+        return text
 
     def total_seconds(self) -> float:
         return round(sum(piece.seconds for piece in pieces_for(self.plans())), 3)
 
     def review(self) -> list[ReviewRow]:
+        if self.auto:
+            return self._auto_review()
         rows = []
         for p in self.order:
             f = self.found.get(p)
@@ -315,6 +363,23 @@ class MontageSession:
                         else "all kills unticked - last 5 s kept")
             rows.append(ReviewRow(p, tuple((k, k not in dropped) for k in f.kills), plan.flagged,
                                   note, len(plan.cuts.segments), plan.cuts.duration))
+        return rows
+
+    def _auto_review(self) -> list[ReviewRow]:
+        """Rows in Climp's montage order, then the clips it left out, then unreadable ones."""
+        m = self.auto_montage()
+
+        def kills_of(p: Path) -> tuple[tuple[float, bool], ...]:
+            dropped = self.dropped.get(p, set())
+            return tuple((k, k not in dropped) for k in self.found[p].kills)
+
+        rows = [ReviewRow(c.path, kills_of(c.path), False, None, len(c.cuts.cuts), c.seconds,
+                          notes=tuple(c.notes), role=c.role) for c in m.clips]
+        rows += [ReviewRow(p, kills_of(p), True, why, 0, 0.0) for p, why in m.left_out]
+        for p in self.order:
+            f = self.found.get(p)
+            if f is not None and f.error:
+                rows.append(ReviewRow(p, (), True, "could not be read - left out", 0, 0.0, f.error))
         return rows
 
 
