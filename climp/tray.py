@@ -30,6 +30,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 from climp.db import CANDIDATE, DONE, FAILED, READY, UPLOADING, Db
+from climp.montage.picker import MontageController
 
 log = logging.getLogger(__name__)
 
@@ -189,6 +190,8 @@ class Tray:
         source=None,
         auth=None,
         redo=None,
+        montage: MontageController | None = None,
+        montage_window=None,
     ) -> None:
         self.db = db
         self.stop = stop_event
@@ -200,6 +203,11 @@ class Tray:
         self._source = source
         self._auth = auth
         self._redo = redo
+        # The montage window and its background render. Separate from the
+        # upload queue on purpose: nothing here touches clips.db.
+        self._montage = montage or MontageController()
+        self._montage.on_finished = self._montage_finished
+        self._montage_window = montage_window
         self._menu_state: tuple | None = None
         # Shown in the menu. Several confusing sessions came from looking at
         # an instance started before a fix landed; this makes that visible.
@@ -319,6 +327,10 @@ class Tray:
             yield pystray.Menu.SEPARATOR
             if self._redo is not None:
                 yield pystray.MenuItem("Redo a clip...", self._redo_pick)
+            yield pystray.MenuItem("Make a montage...", self._open_montage)
+            montage_status = self._montage.status_text()
+            if montage_status:
+                yield pystray.MenuItem(montage_status, None, enabled=False)
             yield pystray.MenuItem("Diagnostics", pystray.Menu(*self._diagnostic_items()))
             yield pystray.MenuItem("Open Drive folder", self._open_drive)
             yield pystray.MenuItem("Open log file", self._open_log)
@@ -467,6 +479,47 @@ class Tray:
             except Exception:
                 log.debug("tray notification unavailable", exc_info=True)
         self.refresh()
+
+    # --- montage -------------------------------------------------------------
+
+    def _montage_root(self) -> Path:
+        if self._source is not None:
+            return self._source.clips_root
+        from climp import config as config_module
+
+        return config_module.load().clips_root
+
+    def _open_montage(self, _icon=None, _item=None) -> None:
+        """One window at a time; a second click brings the open one to the front.
+
+        The window runs on its own thread (the controller starts it), so the
+        tray menu never waits on it.
+        """
+        try:
+            root = self._montage_root()
+        except Exception:
+            log.exception("could not read the clips folder for the montage window")
+            return
+        launch = self._montage_window
+        if launch is None:
+            from climp.montage.window import run_window as launch
+        if self._montage.open_window(lambda: launch(self._montage, root)):
+            log.info("montage window opened for %s", root)
+
+    def _montage_finished(self, job) -> None:
+        self.refresh()
+        if self.icon is None:
+            return
+        message = {
+            "done": f"Montage ready: {job.result}",
+            "failed": "The montage failed. See the log for details.",
+            "cancelled": "Montage cancelled.",
+        }.get(job.state)
+        if message:
+            try:
+                self.icon.notify(message, "Montage")
+            except Exception:
+                log.debug("tray notification unavailable", exc_info=True)
 
     # --- retention (D18/D19) ----------------------------------------------
 
@@ -620,6 +673,7 @@ class Tray:
             retention,
             source,
             self._deferring,
+            self._montage.status_text(),
         )
 
     def _show(self, image) -> None:

@@ -359,3 +359,61 @@ def test_the_menu_is_not_rebuilt_when_nothing_changed(db: Db):
     db.insert_candidate(CLIP)
     t.refresh()
     assert t._menu_signature() != first, "a real change must still rebuild it"
+
+
+# --- montage ------------------------------------------------------------------
+
+
+def menu_texts(tray: Tray) -> list[str]:
+    return [item.text for item in tray._menu().items if item is not pystray_separator()]
+
+
+def pystray_separator():
+    import pystray
+
+    return pystray.Menu.SEPARATOR
+
+
+def test_make_a_montage_is_in_the_menu(tray: Tray):
+    assert "Make a montage..." in menu_texts(tray)
+
+
+def test_the_montage_item_opens_one_window_only(db: Db, tmp_path: Path):
+    opened, release = [], threading.Event()
+
+    def window(controller, root):
+        opened.append(root)
+        release.wait(5)
+
+    source = type("Src", (), {"clips_root": tmp_path, "exists": lambda self: True,
+                              "clip_count": lambda self: 0})()
+    t = Tray(db, threading.Event(), source=source, montage_window=window)
+    t._open_montage()
+    t._open_montage()
+    for _ in range(100):
+        if opened:
+            break
+        import time
+
+        time.sleep(0.01)
+    assert opened == [tmp_path]
+    assert t._montage.raise_requested.is_set()
+    release.set()
+
+
+class FakeJob:
+    def __init__(self, state="rendering", done=2, total=7):
+        self.state, self.done_pieces, self.total_pieces = state, done, total
+
+
+def test_the_tray_shows_render_progress(db: Db, tray: Tray):
+    assert not any(t.startswith("Montage:") for t in menu_texts(tray))
+    tray._montage.job = FakeJob()
+    assert "Montage: rendering 2/7" in menu_texts(tray)
+
+
+def test_render_progress_rebuilds_the_menu(db: Db, tray: Tray):
+    tray._montage.job = FakeJob(done=1)
+    first = tray._menu_signature()
+    tray._montage.job = FakeJob(done=2)
+    assert tray._menu_signature() != first

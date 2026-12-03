@@ -1,0 +1,97 @@
+"""Drives the real montage window with fake clips, detector and renderer.
+
+Needs a display, so it only runs when CLIMP_GUI_TESTS=1 (locally, or under
+xvfb-run on Linux). CI covers the same decisions in test_montage_picker.py.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+if os.environ.get("CLIMP_GUI_TESTS") != "1":
+    pytest.skip("set CLIMP_GUI_TESTS=1 to drive the real window", allow_module_level=True)
+
+tk = pytest.importorskip("tkinter")
+
+from climp.montage.job import MontageJob  # noqa: E402
+from climp.montage.picker import ClipEntry, MontageController  # noqa: E402
+from climp.montage.window import MontageWindow  # noqa: E402
+
+
+def entries(n=3):
+    base = dt.datetime(2026, 12, 2, 0, 0, 46)
+    return [ClipEntry(Path(f"clip{i}.mp4"), base - dt.timedelta(hours=i), True, 1, 1)
+            for i in range(n)]
+
+
+def detector(path):
+    table = {"clip0.mp4": ([10.0, 30.0], 60.0), "clip1.mp4": ([], 40.0), "clip2.mp4": ([5.0], 20.0)}
+    kills, duration = table[Path(path).name]
+    return SimpleNamespace(kills=kills, duration=duration)
+
+
+def pump(w: MontageWindow, until, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        w.root.update()
+        if until():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_pick_review_and_render(tmp_path: Path):
+    gate = threading.Event()
+
+    def renderer(pieces, work_dir, use_nvenc=True, progress=None, cancel=None):
+        gate.wait(5)
+        for i in range(len(pieces)):
+            progress(i + 1, len(pieces))
+        return Path(work_dir) / "montage.mp4"
+
+    ctl = MontageController(lambda plans, **kw: MontageJob(plans, work_root=tmp_path,
+                                                           renderer=renderer, **kw))
+    w = MontageWindow(ctl, tmp_path, lister=lambda root: entries(),
+                      thumb_maker=lambda e: None, detector=detector)
+    try:
+        w.build()
+        assert len(w.tree.get_children()) == 3
+        assert str(w.find_button.cget("state")) == "disabled"
+
+        w.toggle_clip(Path("clip2.mp4"))
+        w.toggle_clip(Path("clip0.mp4"))
+        w.toggle_clip(Path("clip1.mp4"))
+        assert w.order_box.get(0, "end")[0].startswith("1.")
+        w.order_box.selection_set(2)
+        w._move_selected(-1)                       # clip1 up one
+        assert w.session.order == [Path("clip2.mp4"), Path("clip1.mp4"), Path("clip0.mp4")]
+
+        w.find_kills()
+        assert pump(w, lambda: w._screen == "review")
+        assert "Montage length" in w.status.cget("text")
+        flags = [c for c in w.review_inner.winfo_children()]
+        assert flags
+        total = w.session.total_seconds()
+
+        w._kill_changed(Path("clip0.mp4"), 30.0, SimpleNamespace(get=lambda: False))
+        assert w.session.total_seconds() == pytest.approx(total - 3.0)
+
+        w.before_scale.set(3.0)
+        assert pump(w, lambda: w.session.before == 3.0)
+
+        w.make_montage()
+        assert ctl.busy
+        assert str(w.make_button.cget("state")) == "disabled"
+        gate.set()
+        assert pump(w, lambda: ctl.job.state == "done")
+        assert pump(w, lambda: "Montage ready" in w.job_label.cget("text"))
+    finally:
+        gate.set()
+        w.teardown()
