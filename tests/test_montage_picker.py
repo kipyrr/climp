@@ -213,8 +213,10 @@ def test_detect_all_stops_when_cancelled():
 # --- session ----------------------------------------------------------------------
 
 
-def session_with(*paths, before=2.0, after=1.0) -> tuple[MontageSession, CountingDetector]:
-    s = MontageSession(before, after)
+def session_with(*paths, before=2.0, after=1.0, auto=False
+                 ) -> tuple[MontageSession, CountingDetector]:
+    """Manual mode (Automatic unticked) unless ``auto``: the chunk 3 rules."""
+    s = MontageSession(before, after, auto=auto)
     for p in paths:
         s.toggle(p)
     det = CountingDetector(TABLE)
@@ -295,6 +297,63 @@ def test_plans_follow_the_montage_order():
 def test_total_length_matches_the_pieces_that_will_render():
     s, _ = session_with(A, B)
     assert s.total_seconds() == pytest.approx(3.0 + 3.0 + 5.0)
+
+
+# --- automatic mode (chunk 5) -------------------------------------------------------
+
+AUTO_TABLE = {"one.mp4": ([30.0], 60.0), "none.mp4": ([], 40.0),
+              "triple.mp4": ([10.0, 12.0, 14.0], 60.0), "double.mp4": ([20.0, 21.0], 60.0)}
+
+
+def auto_session(*names):
+    s = MontageSession()
+    for n in names:
+        s.toggle(Path(n))
+    det = CountingDetector(AUTO_TABLE)
+    s.add_found(detect_all(s.needs_detection(), det))
+    return s, det
+
+
+def test_automatic_is_the_default_and_climp_orders_the_clips():
+    s, _ = auto_session("one.mp4", "none.mp4", "triple.mp4", "double.mp4")
+    assert s.auto
+    assert [p.path.name for p in s.plans()] == ["triple.mp4", "one.mp4", "double.mp4"]
+    rows = s.review()
+    assert [r.path.name for r in rows] == ["triple.mp4", "one.mp4", "double.mp4", "none.mp4"]
+    assert rows[0].role == "hook" and rows[2].role == "ending"
+    assert rows[3].flagged and rows[3].note == "left out: no kills found"
+    assert any("kept as one piece" in n for n in rows[0].notes)
+    assert s.summary().startswith("Climp's plan: 3 clips")
+
+
+def test_automatic_mode_still_lets_kip_untick_a_kill():
+    s, det = auto_session("triple.mp4", "one.mp4")
+    s.set_kill(Path("one.mp4"), 30.0, keep=False)
+    assert [p.path.name for p in s.plans()] == ["triple.mp4"]
+    assert s.review()[-1].note == "left out: all its kills are unticked"
+    assert det.calls == [Path("triple.mp4"), Path("one.mp4")]        # no detection again
+
+
+def test_turning_automatic_off_uses_kips_order_and_the_sliders():
+    s, _ = auto_session("one.mp4", "triple.mp4")
+    assert s.set_auto(False) is True
+    assert [p.path.name for p in s.plans()] == ["one.mp4", "triple.mp4"]
+    assert s.plans()[0].cuts.segments == ((28.0, 31.0),)
+    assert s.summary() is None
+    assert s.set_auto(False) is False
+
+
+def test_detect_all_keeps_loudness_and_spectate_for_the_auto_plan():
+    def det(path):
+        return SimpleNamespace(kills=[30.0], duration=60.0, loudness=[-30.0] * 600,
+                               spectate=[(10.0, 20.0)], spectate_kills=[15.0])
+    found = detect_all([A], det)[A]
+    assert found.loudness == tuple([-30.0] * 600)
+    assert found.spectate == ((10.0, 20.0),) and found.spectate_kills == (15.0,)
+    s = MontageSession()
+    s.toggle(A)
+    s.add_found({A: found})
+    assert any("seen while spectating" in n for n in s.review()[0].notes)
 
 
 # --- controller ---------------------------------------------------------------------
