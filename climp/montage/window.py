@@ -7,8 +7,13 @@ Two screens in one window:
    Up/Down/Remove or dragging rearranges. "Find kills" runs detection on a
    worker thread.
 2. Review: kill times per clip, each with a checkbox. Unticking a kill or
-   moving a slider re-plans at once without detecting again. Clips with no
-   kills say "last 5 s kept". "Make montage" starts the background render.
+   moving a slider re-plans at once without detecting again. "Make montage"
+   starts the background render.
+
+Since chunk 5 "Automatic" is on by default: Climp picks the timing, the
+order, what to leave out and the length, and the review screen says what it
+decided and why. Kip can just click Make montage. Unticking Automatic brings
+back his own order and the two sliders (and the old "last 5 s kept" rule).
 
 Every Tk call happens on this window's own thread. Worker threads (thumbnails,
 detection) never touch a widget: they post to a queue that ``_poll`` drains.
@@ -94,6 +99,8 @@ class MontageWindow:
         style.configure("Clips.Treeview", rowheight=THUMB_HEIGHT + 8)
         style.configure("Flag.TLabel", foreground="#b35c00")
         style.configure("Head.TLabel", font=("Segoe UI", 10, "bold"))
+        style.configure("Why.TLabel", foreground="#555555")
+        style.configure("Plan.TLabel", font=("Segoe UI", 10), foreground="#1d4f91")
 
         self._blank = tk.PhotoImage(master=root, width=THUMB_WIDTH, height=THUMB_HEIGHT)
 
@@ -104,6 +111,7 @@ class MontageWindow:
         self.body.pack(fill="both", expand=True)
 
         self._load_clips()
+        self.set_auto(self.session.auto)
         self._spawn(self._thumb_worker, "climp-montage-thumbs")
         self._show_pick()
         root.after(POLL_MS, self._poll)
@@ -217,7 +225,8 @@ class MontageWindow:
         ttk.Button(buttons, text="Up", command=lambda: self._move_selected(-1)).pack(side="left")
         ttk.Button(buttons, text="Down", command=lambda: self._move_selected(1)).pack(side="left", padx=4)
         ttk.Button(buttons, text="Remove", command=self._remove_selected).pack(side="left")
-        self.order_hint = ttk.Label(right, text="Drag to reorder.", foreground="gray")
+        self.order_hint = ttk.Label(right, text="", foreground="gray", wraplength=360,
+                                    justify="left")
         self.order_hint.grid(row=2, column=0, sticky="w")
 
     def _load_clips(self) -> None:
@@ -349,17 +358,27 @@ class MontageWindow:
         for child in self.review_inner.winfo_children():
             child.destroy()
         self._kill_vars.clear()
-        for n, row in enumerate(self.session.review(), 1):
+        plan = self.session.summary()
+        if plan:
+            ttk.Label(self.review_inner, text=plan, style="Plan.TLabel", wraplength=900,
+                      justify="left").pack(anchor="w", pady=(0, 4))
+        n = 0
+        for row in self.session.review():
             box = ttk.Frame(self.review_inner, padding=(0, 6))
             box.pack(fill="x", anchor="w")
-            if row.error:
-                summary = "left out"
+            if row.error or (self.session.auto and row.flagged):
+                summary, head = "left out", "-"
             else:
+                n += 1
                 summary = f"{row.cut_count} cut{'s' if row.cut_count != 1 else ''}, {fmt_length(row.seconds)}"
-            ttk.Label(box, text=f"{n}.  {self._label_for(row.path)}     ({summary})",
+                head = f"{n}."
+            role = {"hook": "   [opens]", "ending": "   [closes]"}.get(row.role or "", "")
+            ttk.Label(box, text=f"{head}  {self._label_for(row.path)}     ({summary}){role}",
                       style="Head.TLabel").pack(anchor="w")
             if row.note:
                 ttk.Label(box, text=f"⚠  {row.note}", style="Flag.TLabel").pack(anchor="w", padx=18)
+            for why in row.notes:
+                ttk.Label(box, text=f"•  {why}", style="Why.TLabel").pack(anchor="w", padx=18)
             if row.kills:
                 grid = ttk.Frame(box)
                 grid.pack(anchor="w", padx=18)
@@ -383,6 +402,14 @@ class MontageWindow:
     def _build_bottom(self) -> None:
         bar = ttk.Frame(self.root, padding=(8, 0, 8, 8))
         bar.pack(fill="x", side="bottom")
+
+        mode = ttk.Frame(bar)
+        mode.pack(fill="x")
+        self.auto_var = tk.BooleanVar(master=self.root, value=self.session.auto)
+        self.auto_check = ttk.Checkbutton(
+            mode, text="Automatic: Climp picks the timing, order and length (recommended)",
+            variable=self.auto_var, command=self._auto_toggled)
+        self.auto_check.pack(side="left")
 
         sliders = ttk.Frame(bar)
         sliders.pack(fill="x")
@@ -424,6 +451,26 @@ class MontageWindow:
         scale.set(value)
         scale.pack(fill="x")
         return scale
+
+    def _auto_toggled(self) -> None:
+        self.set_auto(self.auto_var.get())
+
+    def set_auto(self, on: bool) -> None:
+        """Automatic on/off. Off: Kip's order and the sliders decide."""
+        self.session.set_auto(on)
+        if self.auto_var.get() != self.session.auto:
+            self.auto_var.set(self.session.auto)
+        state = "disabled" if self.session.auto else "normal"
+        for scale in (self.before_scale, self.after_scale):
+            scale.configure(state=state)
+        self.order_hint.configure(
+            text=("Climp orders the montage itself: strongest clip first, next-strongest "
+                  "last. Untick Automatic below to use this order instead."
+                  if self.session.auto else "Drag to reorder."))
+        if self._screen == "review":
+            self._fill_review()
+        else:
+            self._update_actions()
 
     def _before_moved(self, value) -> None:
         if self.session.set_before(float(value)):
@@ -475,7 +522,7 @@ class MontageWindow:
         else:
             self.find_button.pack_forget()
             self.make_button.pack(side="right", padx=4, before=self.progress)
-            ok = bool(self.session.ready())
+            ok = bool(self.session.plans())
             self.make_button.configure(state="normal" if ok and not busy else "disabled")
             self.status.configure(text=f"Montage length: {fmt_length(self.session.total_seconds())}")
         self.cancel_button.configure(state="normal" if busy else "disabled")
