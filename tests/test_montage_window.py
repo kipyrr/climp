@@ -95,3 +95,45 @@ def test_pick_review_and_render(tmp_path: Path):
     finally:
         gate.set()
         w.teardown()
+
+
+def test_finished_montage_shows_its_final_path_and_opens_the_folder(tmp_path: Path):
+    from climp.drive import ResumableUpload
+    from climp.montage.finish import MontageFinisher
+
+    def renderer(pieces, work_dir, use_nvenc=True, progress=None, cancel=None):
+        Path(work_dir).mkdir(parents=True)
+        (Path(work_dir) / "montage.mp4").write_bytes(b"m" * 100)
+        progress(len(pieces), len(pieces))
+        return Path(work_dir) / "montage.mp4"
+
+    class Request:
+        def next_chunk(self, num_retries=0):
+            return None, {"id": "x"}
+
+    class Client:
+        def build_upload(self, path, folder_id, session_uri=None):
+            return ResumableUpload(Request())
+
+    opened = []
+    out = tmp_path / "montages"
+    fin = MontageFinisher(out, client_factory=Client, folder_id=lambda: "gc", opener=opened.append)
+    ctl = MontageController(lambda plans, **kw: MontageJob(plans, renderer=renderer, **kw),
+                            finisher=fin)
+    w = MontageWindow(ctl, tmp_path, lister=lambda root: entries(),
+                      thumb_maker=lambda e: None, detector=detector)
+    try:
+        w.build()
+        assert str(w.folder_button.cget("state")) != "disabled"
+        w.toggle_clip(Path("clip0.mp4"))
+        w.find_kills()
+        assert pump(w, lambda: w._screen == "review")
+        w.make_montage()
+        assert pump(w, lambda: "(in Drive)" in w.job_label.cget("text"))
+        final = ctl.last_montage
+        assert final.parent == out and final.name.startswith("Montage ") and final.exists()
+        assert str(final) in w.job_label.cget("text")
+        w.folder_button.invoke()
+        assert opened == [final]
+    finally:
+        w.teardown()

@@ -417,3 +417,77 @@ def test_render_progress_rebuilds_the_menu(db: Db, tray: Tray):
     first = tray._menu_signature()
     tray._montage.job = FakeJob(done=2)
     assert tray._menu_signature() != first
+
+
+# --- montage chunk 4: final file, Drive upload, montages folder -----------------------
+
+
+class FinishedJob:
+    def __init__(self, upload_state=None, error=None):
+        self.state, self.done_pieces, self.total_pieces = "done", 3, 3
+        self.result = Path("AppData", "Local", "climp", "montages", "Montage 2026-12-03 0150.mp4")
+        self.upload_state, self.upload_error = upload_state, error
+        self.upload_done = self.upload_total = 0
+
+
+class FakeIcon:
+    def __init__(self):
+        self.notes = []
+
+    def notify(self, message, title):
+        self.notes.append((title, message))
+
+    def update_menu(self):
+        pass
+
+
+def finisher_tray(db: Db, opened: list) -> Tray:
+    from climp.montage.finish import MontageFinisher
+    from climp.montage.picker import MontageController
+
+    fin = MontageFinisher(opener=opened.append)
+    return Tray(db, threading.Event(), montage=MontageController(finisher=fin))
+
+
+def test_open_montages_folder_is_in_the_menu_and_selects_the_file(db: Db, tmp_path: Path):
+    opened = []
+    t = finisher_tray(db, opened)
+    t._montage.finisher.out_dir = tmp_path
+    assert "Open montages folder" in menu_texts(t)
+    t._open_montages()
+    assert opened == [tmp_path]
+    job = FinishedJob()
+    job.result = tmp_path / "Montage 2026-12-03 0150.mp4"
+    job.result.write_bytes(b"x")
+    t._montage.job = job
+    t._open_montages()
+    assert opened[-1] == job.result
+
+
+def test_the_tray_names_the_final_path_and_the_upload(db: Db):
+    t = finisher_tray(db, [])
+    t.icon = FakeIcon()
+    job = FinishedJob(upload_state="uploading")
+    t._montage.job = job
+    t._montage_finished(job)
+    title, message = t.icon.notes[-1]
+    assert "Montage ready: " in message and "Montage 2026-12-03 0150.mp4" in message
+    assert "Uploading it to Drive" in message
+    assert "Montage: uploading to Drive 0%" in menu_texts(t)
+
+    job.upload_state = "uploaded"
+    t._montage_uploaded(job)
+    assert t.icon.notes[-1] == ("Montage uploaded", "Montage 2026-12-03 0150.mp4 is in your Drive folder.")
+    assert "Montage: done, in Drive" in menu_texts(t)
+    assert "Retry montage upload" not in menu_texts(t)
+
+
+def test_a_failed_montage_upload_offers_a_retry(db: Db):
+    t = finisher_tray(db, [])
+    t.icon = FakeIcon()
+    job = FinishedJob(upload_state="failed", error="not signed in to Google")
+    t._montage.job = job
+    t._montage_uploaded(job)
+    assert "not signed in to Google" in t.icon.notes[-1][1]
+    assert "Retry montage upload" in menu_texts(t)
+    assert "Montage: done, Drive upload failed" in menu_texts(t)

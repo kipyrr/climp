@@ -34,6 +34,8 @@ from climp import retention
 from climp import status
 from climp.db import Db
 from climp.drive import AuthExpired, DriveClient
+from climp.montage.finish import MontageFinisher
+from climp.montage.picker import MontageController
 from climp.reconciler import reconcile
 from climp.settle import POLL_SECONDS, DbSettleChecker
 from climp.uploader import UploadWorker
@@ -421,6 +423,30 @@ class Application:
             self.stop.wait(REDO_POLL_SECONDS)
         self.db.close()
 
+    def montage_drive_client(self) -> DriveClient:
+        """A Drive client for the montage upload only.
+
+        Its own client (and HTTP connection) because the upload worker's is
+        not shared across threads. Never opens a browser: if sign-in is needed
+        this raises AuthExpired and the montage stays on disk.
+        """
+        if not self.drive_ready:
+            raise AuthExpired("not signed in to Google")
+        client = DriveClient(self.cfg.client_secret_path, self.cfg.token_path)
+        client.authorise()
+        return client
+
+    def make_montage_controller(self) -> MontageController:
+        """Save to %LOCALAPPDATA%\\climp\\montages, upload to Game Clips, report, tidy."""
+        finisher = MontageFinisher(
+            clips_root=lambda: self.cfg.clips_root,
+            client_factory=self.montage_drive_client,
+            folder_id=lambda: self.folder_id,
+            reporter=status.report,
+        )
+        threading.Thread(target=finisher.tidy, name="climp-montage-tidy", daemon=True).start()
+        return MontageController(finisher=finisher)
+
     def redo_clip(self, path: Path) -> str:
         """Re-edit and re-upload one clip. Called from the tray's "Redo a clip..."."""
         return redo_module.redo(self.db, Path(path))
@@ -616,6 +642,7 @@ def main() -> None:
         source=app.source_control,
         auth=app,
         redo=app.redo_clip,
+        montage=app.make_montage_controller(),
     )
     log.info("running in the tray. Use its Quit item to stop.")
     try:

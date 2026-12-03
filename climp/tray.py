@@ -207,6 +207,7 @@ class Tray:
         # upload queue on purpose: nothing here touches clips.db.
         self._montage = montage or MontageController()
         self._montage.on_finished = self._montage_finished
+        self._montage.on_uploaded = self._montage_uploaded
         self._montage_window = montage_window
         self._menu_state: tuple | None = None
         # Shown in the menu. Several confusing sessions came from looking at
@@ -331,6 +332,10 @@ class Tray:
             montage_status = self._montage.status_text()
             if montage_status:
                 yield pystray.MenuItem(montage_status, None, enabled=False)
+            if self._montage.can_retry_upload:
+                yield pystray.MenuItem("Retry montage upload", self._retry_montage_upload)
+            if self._montage.finisher is not None:
+                yield pystray.MenuItem("Open montages folder", self._open_montages)
             yield pystray.MenuItem("Diagnostics", pystray.Menu(*self._diagnostic_items()))
             yield pystray.MenuItem("Open Drive folder", self._open_drive)
             yield pystray.MenuItem("Open log file", self._open_log)
@@ -506,20 +511,48 @@ class Tray:
         if self._montage.open_window(lambda: launch(self._montage, root)):
             log.info("montage window opened for %s", root)
 
-    def _montage_finished(self, job) -> None:
-        self.refresh()
+    def _notify(self, message: str, title: str) -> None:
         if self.icon is None:
             return
+        try:
+            # Windows cuts balloon text at 255 characters (and may refuse longer).
+            self.icon.notify(message if len(message) <= 250 else message[:247] + "...", title)
+        except Exception:
+            log.debug("tray notification unavailable", exc_info=True)
+
+    def _montage_finished(self, job) -> None:
+        self.refresh()
+        done = f"Montage ready: {job.result}"
+        if getattr(job, "upload_state", None) == "uploading":
+            done += "\nUploading it to Drive now."
         message = {
-            "done": f"Montage ready: {job.result}",
+            "done": done,
             "failed": "The montage failed. See the log for details.",
             "cancelled": "Montage cancelled.",
         }.get(job.state)
         if message:
-            try:
-                self.icon.notify(message, "Montage")
-            except Exception:
-                log.debug("tray notification unavailable", exc_info=True)
+            self._notify(message, "Montage")
+
+    def _montage_uploaded(self, job) -> None:
+        self.refresh()
+        name = Path(job.result).name if job.result else "The montage"
+        if job.upload_state == "uploaded":
+            self._notify(f"{name} is in your Drive folder.", "Montage uploaded")
+        elif job.upload_state == "failed":
+            self._notify(f"Drive upload failed: {job.upload_error}\n"
+                         f"It is still saved in {Path(job.result).parent if job.result else 'the montages folder'}. "
+                         "Use 'Retry montage upload' in the tray menu.", "Montage")
+
+    def _retry_montage_upload(self, _icon=None, _item=None) -> None:
+        if self._montage.retry_upload():
+            log.info("montage upload retried from the tray")
+        self.refresh()
+
+    def _open_montages(self, _icon=None, _item=None) -> None:
+        try:
+            self._montage.reveal()
+        except Exception:
+            log.exception("could not open the montages folder")
 
     # --- retention (D18/D19) ----------------------------------------------
 
@@ -674,6 +707,7 @@ class Tray:
             source,
             self._deferring,
             self._montage.status_text(),
+            self._montage.can_retry_upload,
         )
 
     def _show(self, image) -> None:
